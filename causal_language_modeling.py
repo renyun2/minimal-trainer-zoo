@@ -1,6 +1,3 @@
-# End-to-end script running the Hugging Face Trainer
-# for causal language modeling. Based on the Tasks documentation
-# originally from: https://hf.co/docs/transformers/tasks/language_modeling
 from accelerate import PartialState
 from datasets import load_dataset
 from transformers import (
@@ -10,105 +7,115 @@ from transformers import (
     Trainer,
     TrainingArguments,
 )
+import sys
 
-# Constants
 model_name = "distilgpt2"
 dataset_name = "wikitext"
 dataset_config = "wikitext-2-raw-v1"
 
-# Load dataset
-print(f"Downloading dataset ({dataset_name})")
-dataset = load_dataset(dataset_name, dataset_config, split="train[:500]")
-dataset = dataset.train_test_split(test_size=0.2)
 
-# Tokenize the dataset
-tokenizer = AutoTokenizer.from_pretrained(model_name)
+def log_print(message, output_capture=None):
+    print(message)
+    if output_capture:
+        output_capture.write(message + "\n")
 
 
-def tokenize_function(examples):
-    return tokenizer(examples["text"])
+def run_causal_lm_training(
+    learning_rate=2e-5,
+    batch_size=8,
+    epochs=2,
+    output_dir="results/causal_language_modeling",
+    output_capture=None,
+    sample_size=500,
+):
+    log_print(f"开始因果语言建模训练...", output_capture)
+    log_print(f"模型: {model_name}", output_capture)
+    log_print(f"数据集: {dataset_name}/{dataset_config}", output_capture)
+    log_print(f"学习率: {learning_rate}, 批次大小: {batch_size}, 轮数: {epochs}", output_capture)
+
+    log_print(f"下载数据集 ({dataset_name})...", output_capture)
+    dataset = load_dataset(dataset_name, dataset_config, split=f"train[:{sample_size}]")
+    dataset = dataset.train_test_split(test_size=0.2)
+
+    log_print(f"加载分词器 {model_name}...", output_capture)
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+
+    def tokenize_function(examples):
+        return tokenizer(examples["text"])
+
+    log_print(f"分词数据集...", output_capture)
+    tokenized_dataset = dataset.map(tokenize_function, batched=True, remove_columns=dataset["train"].column_names)
+
+    block_size = 128
+
+    def group_texts(examples):
+        concatenated_examples = {k: sum(examples[k], []) for k in examples.keys()}
+        total_length = len(concatenated_examples[list(examples.keys())[0]])
+        if total_length >= block_size:
+            total_length = (total_length // block_size) * block_size
+        result = {
+            k: [t[i : i + block_size] for i in range(0, total_length, block_size)]
+            for k, t in concatenated_examples.items()
+        }
+        result["labels"] = result["input_ids"].copy()
+        return result
+
+    tokenized_dataset = tokenized_dataset.map(group_texts, batched=True)
+
+    tokenizer.pad_token = tokenizer.eos_token
+    data_collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
+
+    log_print(f"实例化模型 ({model_name})...", output_capture)
+    model = AutoModelForCausalLM.from_pretrained(model_name)
+
+    log_print(f"创建训练参数 (权重保存在 `{output_dir}`)...", output_capture)
+    training_args = TrainingArguments(
+        output_dir=output_dir,
+        learning_rate=learning_rate,
+        per_device_train_batch_size=batch_size,
+        per_device_eval_batch_size=batch_size,
+        num_train_epochs=epochs,
+        weight_decay=0.01,
+        evaluation_strategy="epoch",
+        save_strategy="epoch",
+        logging_steps=10,
+    )
+
+    log_print("创建 Trainer...", output_capture)
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=tokenized_dataset["train"],
+        eval_dataset=tokenized_dataset["test"],
+        data_collator=data_collator,
+    )
+
+    log_print("开始训练...", output_capture)
+    trainer.train()
+
+    log_print("训练完成！", output_capture)
+    log_print(f"模型已保存到: {output_dir}", output_capture)
+
+    return trainer
 
 
-print(f"Tokenizing dataset for {model_name}...")
-tokenized_dataset = dataset.map(tokenize_function, batched=True, remove_columns=dataset["train"].column_names)
-
-# We still need to concatenate our sequences
-# and split them into shorter chunks to ease
-# minimal RAM usage
-block_size = 128
-
-
-def group_texts(examples):
-    # Concatenate all texts.
-    concatenated_examples = {k: sum(examples[k], []) for k in examples.keys()}
-    total_length = len(concatenated_examples[list(examples.keys())[0]])
-    # We drop the small remainder, we could add padding if the model supported it instead of this drop, you can
-    # customize this part to your needs.
-    if total_length >= block_size:
-        total_length = (total_length // block_size) * block_size
-    # Split by chunks of block_size.
-    result = {
-        k: [t[i : i + block_size] for i in range(0, total_length, block_size)]
-        for k, t in concatenated_examples.items()
-    }
-    result["labels"] = result["input_ids"].copy()
-    return result
+def run_inference(text, model_path=None):
+    tokenizer = AutoTokenizer.from_pretrained(model_path or model_name)
+    model = AutoModelForCausalLM.from_pretrained(model_path or model_name)
+    
+    inputs = tokenizer(text, return_tensors="pt")
+    if PartialState().device.type != "cpu":
+        inputs = {k: v.to(PartialState().device) for k, v in inputs.items()}
+        model = model.to(PartialState().device)
+    
+    outputs = model.generate(**inputs, max_new_tokens=100, do_sample=True, top_k=50, top_p=0.95)
+    return tokenizer.decode(outputs[0], skip_special_tokens=True)
 
 
-# And apply
-tokenized_dataset = tokenized_dataset.map(group_texts, batched=True)
-
-# Create an efficient collator which dynamically pads
-# End-of-sequence as the padding token and mlm=False will
-# use the inputs as labels, shifted to the right by one element
-tokenizer.pad_token = tokenizer.eos_token
-data_collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
-
-print(f"Instantiating model ({model_name})...")
-model = AutoModelForCausalLM.from_pretrained(model_name)
-
-# Define the hyperparameters in the TrainingArguments
-print("Creating training arguments (weights are stored at `results/causal_language_modeling`)...")
-training_args = TrainingArguments(
-    output_dir="results/causal_language_modeling",  # Where weights are stored
-    learning_rate=2e-5,  # The learning rate during training
-    per_device_train_batch_size=8,  # Number of samples per batch during training
-    per_device_eval_batch_size=8,  # Number of samples per batch during evaluation
-    num_train_epochs=2,  # How many iterations through the dataloaders should be done
-    weight_decay=0.01,  # Regularization penalization
-    evaluation_strategy="epoch",  # How often metrics on the evaluation dataset should be computed
-    save_strategy="epoch",  # When to try and save the best model (such as a step number or every iteration)
-)
-
-# Create the `Trainer`, passing in the model and arguments
-# the datasets to train on, how the data should be collated,
-# and the method for computing our metrics
-print("Creating `Trainer`...")
-trainer = Trainer(
-    model=model,
-    args=training_args,
-    train_dataset=tokenized_dataset["train"],
-    eval_dataset=tokenized_dataset["test"],
-    data_collator=data_collator,
-)
-
-# Initiate training
-print("Training...")
-trainer.train()
-
-# Performing inference
-text = "Somatic hypermutation allows the immune system to"
-# We need to tokenize the inputs and turn them to PyTorch tensors
-encoded_input = tokenizer(text, return_tensors="pt").input_ids
-
-# To move the batch to the right device automatically, use `PartialState().device`
-# which will always work no matter the environment
-encoded_input = encoded_input.to(PartialState().device)
-# Can also be `encoded_input.to("cuda")`
-
-# Then we can perform inference via `model.generate`:
-print("Performing inference...")
-outputs = model.generate(encoded_input, max_new_tokens=100, do_sample=True, top_k=50, top_p=0.95)
-
-# Finally, decode our outputs
-print(f"Prediction: {tokenizer.batch_decode(outputs, skip_special_tokens=True)}")
+if __name__ == "__main__":
+    run_causal_lm_training()
+    
+    text = "Somatic hypermutation allows the immune system to"
+    print(f"\n推理测试: {text}")
+    result = run_inference(text)
+    print(f"生成结果: {result}")

@@ -1,6 +1,3 @@
-# End-to-end script running the Hugging Face Trainer
-# for sequence classification. Based on the Tasks documentation
-# originally from: https://hf.co/docs/transformers/tasks/sequence_classification
 import evaluate
 import numpy as np
 import torch
@@ -13,98 +10,117 @@ from transformers import (
     TrainingArguments,
 )
 
-# Constants
 model_name = "distilbert-base-uncased"
 dataset_name = "imdb"
 metric = "accuracy"
 
-# AutoModel requires the label mapping
 id2label = {0: "NEGATIVE", 1: "POSITIVE"}
 label2id = {v: k for k, v in id2label.items()}
 
-# Load dataset
-print(f"Downloading dataset ({dataset_name})")
-dataset = load_dataset(dataset_name)
 
-# Tokenize the dataset
-tokenizer = AutoTokenizer.from_pretrained(model_name)
-
-
-def tokenize_function(examples):
-    return tokenizer(examples["text"], truncation=True)
+def log_print(message, output_capture=None):
+    print(message)
+    if output_capture:
+        output_capture.write(message + "\n")
 
 
-print(f"Tokenizing dataset for {model_name}...")
-tokenized_dataset = dataset.map(tokenize_function, batched=True)
+def run_sequence_classification_training(
+    learning_rate=2e-5,
+    batch_size=32,
+    max_steps=5,
+    output_dir="results/sequence_classification",
+    output_capture=None,
+    sample_size=None,
+):
+    log_print(f"开始序列分类训练...", output_capture)
+    log_print(f"模型: {model_name}", output_capture)
+    log_print(f"数据集: {dataset_name}", output_capture)
+    log_print(f"学习率: {learning_rate}, 批次大小: {batch_size}, 最大步数: {max_steps}", output_capture)
 
-# Create an efficient collator which dynamically pads
-data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+    log_print(f"下载数据集 ({dataset_name})...", output_capture)
+    dataset = load_dataset(dataset_name)
+    
+    if sample_size:
+        dataset["train"] = dataset["train"].select(range(min(sample_size, len(dataset["train"]))))
+        dataset["test"] = dataset["test"].select(range(min(sample_size // 5, len(dataset["test"]))))
 
-# Handle computation of our metrics
-print(f"Loading metric ({metric})...")
-accuracy = evaluate.load(metric)
+    log_print(f"加载分词器 {model_name}...", output_capture)
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+
+    def tokenize_function(examples):
+        return tokenizer(examples["text"], truncation=True)
+
+    log_print(f"分词数据集...", output_capture)
+    tokenized_dataset = dataset.map(tokenize_function, batched=True)
+
+    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+
+    log_print(f"加载评估指标 ({metric})...", output_capture)
+    accuracy = evaluate.load(metric)
+
+    def compute_metrics(evaluation_preds):
+        predictions, labels = evaluation_preds
+        predictions = np.argmax(predictions, axis=1)
+        return accuracy.compute(predictions=predictions, references=labels)
+
+    log_print(f"实例化模型 ({model_name})...", output_capture)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        model_name, num_labels=2, id2label=id2label, label2id=label2id
+    )
+
+    log_print(f"创建训练参数 (权重保存在 `{output_dir}`)...", output_capture)
+    training_args = TrainingArguments(
+        output_dir=output_dir,
+        learning_rate=learning_rate,
+        per_device_train_batch_size=batch_size,
+        max_steps=max_steps,
+        weight_decay=0.01,
+        report_to="tensorboard",
+        logging_steps=1,
+    )
+
+    log_print("创建 Trainer...", output_capture)
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=tokenized_dataset["train"],
+        eval_dataset=tokenized_dataset["test"],
+        data_collator=data_collator,
+        compute_metrics=compute_metrics,
+    )
+
+    log_print("开始训练...", output_capture)
+    trainer.train()
+
+    log_print("训练完成！", output_capture)
+    log_print(f"模型已保存到: {output_dir}", output_capture)
+
+    return trainer
 
 
-def compute_metrics(evaluation_preds):
-    predictions, labels = evaluation_preds
-    predictions = np.argmax(predictions, axis=1)
-    return accuracy.compute(predictions=predictions, references=labels)
+def run_inference(text, model_path=None):
+    tokenizer = AutoTokenizer.from_pretrained(model_path or model_name)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        model_path or model_name, num_labels=2, id2label=id2label, label2id=label2id
+    )
+    
+    inputs = tokenizer(text, return_tensors="pt")
+    if torch.cuda.is_available():
+        inputs = {k: v.to("cuda") for k, v in inputs.items()}
+        model = model.to("cuda")
+    
+    model.eval()
+    with torch.inference_mode():
+        logits = model(**inputs).logits
+    
+    predicted_class = logits.argmax().item()
+    return id2label[predicted_class]
 
 
-print(f"Instantiating model ({model_name})...")
-model = AutoModelForSequenceClassification.from_pretrained(
-    model_name, num_labels=2, id2label=id2label, label2id=label2id
-)
-
-# Define the hyperparameters in the TrainingArguments
-print("Creating training arguments (weights are stored at `results/sequence_classification`)...")
-training_args = TrainingArguments(
-    output_dir="results/sequence_classification",  # Where weights are stored
-    learning_rate=2e-5,  # The learning rate during training
-    per_device_train_batch_size=32,  # Number of samples per batch during training
-    # per_device_eval_batch_size=32,  # Number of samples per batch during evaluation
-    max_steps=5,  # How many iterations through the dataloaders should be done
-    weight_decay=0.01,  # Regularization penalization
-    # evaluation_strategy="steps",  # How often metrics on the evaluation dataset should be computed
-    # save_strategy="steps",  # When to try and save the best model (such as a step number or every iteration)
-    # eval_steps=5,
-    report_to="tensorboard",  # Where to report metrics (such as to TensorBoard)
-)
-
-# Create the `Trainer`, passing in the model and arguments
-# the datasets to train on, how the data should be collated,
-# and the method for computing our metrics
-print("Creating `Trainer`...")
-trainer = Trainer(
-    model=model,
-    args=training_args,
-    train_dataset=tokenized_dataset["train"],
-    eval_dataset=tokenized_dataset["test"],
-    data_collator=data_collator,
-    compute_metrics=compute_metrics,
-)
-
-# Initiate training
-print("Training...")
-trainer.train()
-
-# Push to hub
-print("Pushing to hub...")
-kwargs = {"finetuned_from": model_name, "tasks": "text-classification"}
-trainer.push_to_hub(**kwargs)
-
-# Performing inference
-text = "This was a masterpiece. Not completely faithful to the books, but enthralling from beginning to end. Might be my favorite of the three."
-# We need to tokenize the inputs and turn them to PyTorch tensors
-encoded_input = tokenizer(text, return_tensors="pt").to("cuda")
-
-# Then we can perform raw torch inference:
-print("Performing inference...")
-model.eval()
-with torch.inference_mode():
-    logits = model(**encoded_input).logits
-
-# Finally, decode our outputs
-predicted_class = logits.argmax().item()
-print(f"Prediction: {id2label[predicted_class]}")
-# Can also use `model.config.id2label` instead
+if __name__ == "__main__":
+    run_sequence_classification_training()
+    
+    text = "This was a masterpiece. Not completely faithful to the books, but enthralling from beginning to end."
+    print(f"\n推理测试: {text}")
+    result = run_inference(text)
+    print(f"分类结果: {result}")
