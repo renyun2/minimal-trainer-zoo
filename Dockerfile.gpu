@@ -1,0 +1,51 @@
+# GPU版本 Dockerfile - 使用阿里云镜像源加速构建
+FROM nvidia/cuda:11.8.0-cudnn8-runtime-ubuntu22.04
+
+# 设置工作目录
+WORKDIR /app
+
+# 配置阿里云apt源
+RUN sed -i 's/archive.ubuntu.com/mirrors.aliyun.com/g' /etc/apt/sources.list && \
+    sed -i 's/security.ubuntu.com/mirrors.aliyun.com/g' /etc/apt/sources.list && \
+    sed -i 's/ports.ubuntu.com/mirrors.aliyun.com/g' /etc/apt/sources.list && \
+    apt-get update && apt-get install -y --no-install-recommends \
+    software-properties-common \
+    && add-apt-repository -y ppa:deadsnakes/ppa \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    python3.10 \
+    python3.10-dev \
+    python3-pip \
+    git \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+# 配置pip使用阿里云镜像
+RUN pip3 config set global.index-url https://mirrors.aliyun.com/pypi/simple/ && \
+    pip3 config set install.trusted-host mirrors.aliyun.com
+
+# 升级pip
+RUN pip3 install --upgrade pip
+
+# 先复制requirements.txt并安装依赖（利用Docker缓存层）
+COPY visualization/requirements.txt /app/visualization/requirements.txt
+
+# 安装Python依赖（GPU版本）
+RUN pip3 install --no-cache-dir torch torchvision --index-url https://mirrors.aliyun.com/pypi/simple/ && \
+    pip3 install --no-cache-dir -r /app/visualization/requirements.txt
+
+# 复制项目文件
+COPY . /app/
+
+# 设置环境变量
+ENV PYTHONUNBUFFERED=1
+ENV HF_HOME=/tmp/huggingface
+ENV TRANSFORMERS_CACHE=/tmp/transformers
+ENV HF_DATASETS_CACHE=/tmp/datasets
+ENV GRADIO_SERVER_NAME=0.0.0.0
+ENV GRADIO_SERVER_PORT=7860
+
+# 暴露端口
+EXPOSE 7860
+
+# 启动命令
+CMD ["python3", "visualization/app.py"]

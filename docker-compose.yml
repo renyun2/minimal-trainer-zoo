@@ -1,0 +1,47 @@
+version: '3.8'
+
+services:
+  trainer-zoo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: minimal-trainer-zoo:latest
+    container_name: trainer-zoo-visualization
+    ports:
+      - "7860:7860"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - HF_HOME=/tmp/huggingface
+      - TRANSFORMERS_CACHE=/tmp/transformers
+      - HF_DATASETS_CACHE=/tmp/datasets
+      - GRADIO_SERVER_NAME=0.0.0.0
+      - GRADIO_SERVER_PORT=7860
+      - PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+      - PIP_TRUSTED_HOST=mirrors.aliyun.com
+    volumes:
+      # 持久化缓存数据
+      - huggingface_cache:/tmp/huggingface
+      - transformers_cache:/tmp/transformers
+      - datasets_cache:/tmp/datasets
+      # 持久化训练结果
+      - ./results:/app/results
+    # 如果需要GPU支持，取消下面的注释
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7860"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+volumes:
+  huggingface_cache:
+  transformers_cache:
+  datasets_cache:
